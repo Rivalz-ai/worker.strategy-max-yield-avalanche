@@ -1,0 +1,1 @@
+# worker.strategy-max-yield-avalanche
