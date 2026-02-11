@@ -1,0 +1,7 @@
+/vendor
+.idea
+venv
+.DS_Store
+.env
+app
+.vscode

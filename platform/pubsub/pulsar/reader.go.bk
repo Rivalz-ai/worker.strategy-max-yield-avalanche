@@ -1,0 +1,210 @@
+package pulsar
+
+import (
+	"context"
+	"os"
+	"strings"
+
+	"github.com/Rivalz-ai/worker-strategy.max-yield-v2/platform/utils"
+
+	"fmt"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/apache/pulsar-client-go/pulsar"
+	"github.com/google/uuid"
+	e "github.com/Rivalz-ai/worker-strategy.max-yield-v2/platform/base/error"
+	"github.com/Rivalz-ai/worker-strategy.max-yield-v2/platform/base/event"
+	"github.com/Rivalz-ai/worker-strategy.max-yield-v2/platform/config/vault"
+	"github.com/Rivalz-ai/worker-strategy.max-yield-v2/platform/log"
+	"github.com/Rivalz-ai/worker-strategy.max-yield-v2/platform/pubsub/constant"
+)
+
+type Reader struct {
+	id                   string
+	subscriber           pulsar.Reader
+	topic                string
+	topicPartitions      []string
+	ProcessFn            event.ConsumeFn
+	num_consumer         int
+	mu                   sync.Mutex
+	current_num_consumer int
+	configMap            map[string]string
+	clientCfg            pulsar.ClientOptions
+	readerCfg            pulsar.ReaderOptions
+}
+
+// Initial Reader
+func (reader *Reader) Initial(vault *vault.Vault, configPath string, worker_name string, callbackfn event.ConsumeFn) *e.Error {
+	log.Info("Initialing Pulsar reader...", "PULSAR")
+	if configPath == "" {
+		return e.New("Vault config path for Pulsar is empty", "PULSAR", "SUBSCRIBER")
+	}
+	//
+	hostname, err_h := os.Hostname()
+	if err_h != nil {
+		log.Warn(fmt.Sprintf("Error get Hostname: %s", err_h.Error()))
+	}
+
+	reader.id = worker_name + "_" + hostname
+	configPathComponents := strings.Split(configPath, "/")
+	pubsubKind := configPathComponents[len(configPathComponents)-1]
+	globalConfigMap := GetConfig(vault, fmt.Sprintf("pubsub/%s/pulsar", pubsubKind))
+	localConfigPath := fmt.Sprintf("%s/pulsar", configPath)
+	localConfigMap := GetConfig(vault, localConfigPath)
+	configMap := MergeConfig(globalConfigMap, localConfigMap)
+
+	if !ValidateConsumerInfo(configMap) {
+		return errorSubscriberInitialHandler(configMap, "Configs for reader were wrong. Please check again !!!")
+	}
+
+	reader.configMap = configMap
+	topic := configMap["TOPIC"]
+	reader.num_consumer = utils.ItoInt(configMap["NUM_CONSUMER"])
+	reader.topic = topic
+	reader.ProcessFn = callbackfn
+
+	reader.setClientCfg(configMap)
+	reader.setReaderConfig(configMap)
+
+	client, err := pulsar.NewClient(reader.clientCfg)
+	if err != nil {
+		return errorSubscriberInitialHandler(reader.configMap, err.Error())
+	}
+
+	reader.topicPartitions, err = client.TopicPartitions(reader.topic)
+	if err != nil {
+		return errorSubscriberInitialHandler(reader.configMap, err.Error())
+	}
+
+	readerscriber, err := client.CreateReader(reader.readerCfg)
+	if err != nil {
+		return errorSubscriberInitialHandler(reader.configMap, err.Error())
+	}
+
+	defer readerscriber.Close()
+	defer client.Close()
+
+	log.Info(fmt.Sprintf("%s %s: %s", "Pulsar reader brokers: ", reader.configMap["BROKERS"]+" | "+reader.topic, " connected"), "Pulsar", "CONSUMER")
+	return nil
+}
+
+// consume message
+func (reader *Reader) Consume() *e.Error {
+	log.Info(fmt.Sprintf("Number of cosumer: %s", utils.ItoString(reader.num_consumer)))
+	client, err := pulsar.NewClient(reader.clientCfg)
+	if err != nil {
+		return e.New(err.Error(), "CONSUME", "PULSAR")
+	}
+	for i := 0; i < reader.num_consumer; i++ {
+		for _, partition := range reader.topicPartitions {
+			reader.readerCfg.Topic = partition
+			reader.subscriber, _ = client.CreateReader(reader.readerCfg)
+			reader.current_num_consumer += 1
+			go reader.ProcessMesasge(i+1, reader.subscriber)
+		}
+
+	}
+
+	go func() {
+		for {
+			time.Sleep(300 * time.Second)
+			fmt.Println("===>CURRENT_NUM_WORKER: ", reader.current_num_consumer)
+		}
+	}()
+	//
+	c := make(chan os.Signal)
+	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
+	<-c
+	close(c)
+	reader.subscriber.Close() //gracefull shutdown, wait all subcriber done task.
+	log.Info("Consumer stop", "Consumer")
+	return nil
+}
+
+func (reader *Reader) ProcessMesasge(i int, subscriber pulsar.Reader) {
+	defer func() {
+		reader.mu.Lock()
+		if reader.current_num_consumer > 0 {
+			reader.current_num_consumer -= 1
+		}
+		reader.mu.Unlock()
+	}()
+	log.Info(fmt.Sprintf("Consumer: %s-[%s] started", reader.id, utils.ItoString(i)))
+	for {
+		msg, err := subscriber.Next(context.Background())
+		if err != nil {
+			log.Error(err.Error(), "Consumer", "ProcessMesasge")
+		}
+		event, errP := ExtractEvent(msg)
+		if errP != nil {
+			log.Error(errP.Msg(), "Consumer", "ProcessMesasge", event)
+		}
+		event.ProcessedFlow = event.ProcessedFlow + "->" + reader.id
+		event.WorkerID = i
+		err_p := reader.ProcessFn(event) // => callback Fn
+		if err_p != nil {
+			log.Error(err_p.Error(), "Consumer", "ProcessMesasge", event)
+		}
+	}
+}
+
+func (reader *Reader) GetTopicName() string {
+	return reader.topic
+}
+func (reader *Reader) SetStartMessageID(v constant.MessageID) {
+	var msgId pulsar.MessageID
+	if v == constant.LatestMessageID {
+		msgId = pulsar.LatestMessageID()
+	}
+	if v == constant.EarliestMessageID {
+		msgId = pulsar.EarliestMessageID()
+	}
+	reader.readerCfg.StartMessageID = msgId
+}
+func (reader *Reader) SetReceiverQueueSize(v int) {
+	reader.readerCfg.ReceiverQueueSize = v
+}
+func (reader *Reader) SetConsumerSchema(v string) {
+	reader.readerCfg.Schema = pulsar.NewJSONSchema(v, nil)
+}
+func (reader *Reader) GetConsumerSchema() pulsar.Schema {
+	return reader.readerCfg.Schema
+}
+func (reader *Reader) Clean() {
+	reader.subscriber.Close()
+}
+func (reader *Reader) setClientCfg(configMap map[string]string) *e.Error {
+	var err error
+	reader.clientCfg.URL = configMap["BROKERS"]
+	if configMap["USERNAME"] != "" && configMap["PASSWORD"] != "" {
+		reader.clientCfg.Authentication, err = pulsar.NewAuthenticationBasic(
+			configMap["USER_NAME"],
+			configMap["PASSWORD"],
+		)
+		if err != nil {
+			return e.New(err.Error(), "PULSAR", "NewClientConfig")
+		}
+	}
+	if configMap["TOKEN"] != "" {
+		reader.clientCfg.Authentication = pulsar.NewAuthenticationToken(configMap["TOKEN"])
+	}
+	if strings.ToLower(configMap["USE_SSL"]) == "yes" || strings.ToLower(configMap["USE_SSL"]) == "true" {
+		reader.clientCfg.Authentication = pulsar.NewAuthenticationTLS(configMap["SSL_CERT"], configMap["SSL_KEY"])
+		if strings.ToLower(configMap["VERIFY_SSL"]) == "true" || strings.ToLower(configMap["VERIFY_SSL"]) == "yes" {
+			reader.clientCfg.TLSAllowInsecureConnection = true
+		}
+		reader.clientCfg.TLSTrustCertsFilePath = configMap["SSL_CA"]
+	}
+	return nil
+}
+
+func (reader *Reader) setReaderConfig(configMap map[string]string) {
+	reader.readerCfg.Topic = configMap["TOPIC"]
+	reader.readerCfg.Name = "Treehouse-SDK-1.0.1-Consumer" + "-" + uuid.New().String()
+	reader.readerCfg.SubscriptionName = configMap["CONSUMER_GROUP"]
+	// default set consume from last msg
+	reader.readerCfg.StartMessageID = pulsar.LatestMessageID()
+}

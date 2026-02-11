@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package micro;
+
+//path fill gen pb models
+// bp/micro: path will geneate models
+// micro:   package name
+option go_package = "pb/micro;micro";
+
+//import 
+import "google/protobuf/struct.proto";
+import "google/api/annotations.proto";
+
+
+message GenericGRPCRequest {
+  string method_name = 2;
+  google.protobuf.Struct data = 3;
+}
+
+message GenericGRPCResponse {
+  int32  code = 1;
+  string msg = 2;
+  string msg_key =3;
+  int64 total = 4;
+  google.protobuf.Struct data = 5;
+}
+
+service GenericGRPCService{
+  rpc Handler(GenericGRPCRequest) returns (GenericGRPCResponse){
+    option (google.api.http) = {
+      post : "/api/handler"
+      body : "*"
+    };
+  };
+}
